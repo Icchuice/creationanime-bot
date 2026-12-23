@@ -1,413 +1,344 @@
-import json, os, random, datetime, re
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+import json, os, asyncio, datetime, random, hashlib
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-QR_FILE = "payment_qr.jpg"
-
-# ---- PLANS ----
-PLANS = {
-    "basic": {"name": "BASIC", "price": 39, "stars": 100, "limit": 20, "credits": 0, "max_char": 10},
-    "pro": {"name": "PRO", "price": 69, "stars": 175, "limit": 150, "credits": 100, "max_char": 30},
-    "ultra": {"name": "ULTRA", "price": 99, "stars": 250, "limit": 500, "credits": 300, "max_char": 999},
-}
-FREE_LIMIT = 5
-FREE_CHAR = 3
 
 def load(f, d):
     if os.path.exists(f):
-        with open(f) as x: return json.load(x)
+        try:
+            with open(f) as x: return json.load(x)
+        except: return d
     return d
 def save(f, data):
     with open(f, "w") as x: json.dump(data, x, indent=2)
 
-def get_user(uid):
-    db = load("users.json", {})
-    uid = str(uid); today = datetime.date.today().isoformat()
-    if uid not in db:
-        db[uid] = {"name": "", "premium": None, "expiry": None, "used": 0, "last_date": today, "credits": 5, "total_videos": 0, "banned": False, "mode": "fast", "atype": "Anime", "voice": "Off", "music": "Off", "chars": {}}
-        save("users.json", db)
-    if db[uid]["last_date"] != today:
-        db[uid]["used"] = 0; db[uid]["last_date"] = today; save("users.json", db)
-    if db[uid].get("expiry") and db[uid]["expiry"] < today:
-        db[uid]["premium"] = None; db[uid]["expiry"] = None; save("users.json", db)
-    return db[uid]
+DATA = load("data.json", {
+    "propose": {"s1": None, "s2": None, "text": "She Rejected You 💔"},
+    "kiss": {"s1": None, "s2": None, "text": "She Kissed You 😘"},
+    "slap": {"s1": None, "s2": None, "text": "Slapped You 😂"},
+    "hug": {"s1": None, "s2": None, "text": "Hugged You 🤗"},
+    "call": {"p1": None, "msg2": "She Rejected Your Call 💔", "s3": None, "msg4": "She Blocked You For 5 Min 🚫"},
+    "welcome": {"photo": None, "caption": "Welcome {name} to {group} ❤️", "owner": "https://t.me/owner"},
+    "rules": "Abhi Rules set nahi huye. Admin /SetRules se set kare.",
+    "gm": None, "gn": None, "qr": None, "social": None,
+    "warns": {}, "chats": [], "group_count": {}
+})
+def save_data(): save("data.json", DATA)
 
-def get_limit(uid):
-    u = get_user(uid)
-    if uid == ADMIN_ID: return 9999
-    if u["premium"] in PLANS: return PLANS[u["premium"]]["limit"]
-    return FREE_LIMIT
+CALL_COUNT = {}
+BLOCKED = {}
 
-def get_max_char(uid):
-    if uid == ADMIN_ID: return 9999
-    u = get_user(uid)
-    if u["premium"] in PLANS: return PLANS[u["premium"]]["max_char"]
-    return FREE_CHAR
+async def is_admin(update):
+    m = await update.effective_chat.get_member(update.effective_user.id)
+    return m.status in ["creator", "administrator"]
 
-PENDING = {}  # payment pending
-USER_STATE = {}
+def mention(user):
+    return f"@{user.username}" if user.username else f"[{user.first_name}](tg://user?id={user.id})"
 
-# ---- AI VIDEO GENERATE (Yahan API lagana hai) ----
-async def generate_video(photo_file_id, prompt, mode, atype):
-    # TODO: Yahan Replicate / Kling / Runway API key dalna hai
-    # Abhi demo ke liye same photo ko video jaisa bhej rahe hai
-    return photo_file_id
+def count_group(chat_id):
+    DATA["group_count"][str(chat_id)] = DATA["group_count"].get(str(chat_id), 0) + 1
+    save_data()
 
-# ---- START ----
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id
-    if context.args and context.args[0].startswith("ref_"):
-        ref = context.args[0].replace("ref_", "")
-        if ref != str(uid):
-            db = load("users.json", {})
-            if ref in db:
-                db[ref]["credits"] = db[ref].get("credits", 0) + 2
-                save("users.json", db)
-                try: await context.bot.send_message(int(ref), "🎁 Referral! +2 Credits mile! (Dost ne join kiya)")
-                except: pass
-    u = get_user(uid)
-    if u.get("banned"):
-        await update.message.reply_text("❌ Tum ban ho."); return
-    u["name"] = update.message.from_user.first_name; save("users.json", load("users.json", {}))
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 /Animated - Photo se Video", callback_data="help_animated")],
-        [InlineKeyboardButton("🖼️ /Gallery", callback_data="gallery"), InlineKeyboardButton("👤 /Profile", callback_data="profile")],
-        [InlineKeyboardButton("⭐ /Premium", callback_data="show_plans"), InlineKeyboardButton("📖 /Topic", callback_data="topic")],
-        [InlineKeyboardButton("⚙️ /Modes  /AType  /Voice  /Music", callback_data="settings")],
-    ])
+# ---------- START ----------
+async def start(update, context):
+    if str(update.effective_chat.id) not in DATA["chats"]:
+        DATA["chats"].append(str(update.effective_chat.id)); save_data()
     await update.message.reply_text(
-        "👋 *Welcome to CreationAnime* ✨\n*Photo se Anime Video banao, bas ek command me.*\n\n📸 Photo bhejo -> Uspe reply karke likho:\n`/Animated Hawa me baal ur raha hai`\n\nRoz 1 Free Video sabko milega 🎁",
-        parse_mode="Markdown", reply_markup=kb)
+        "👋 *CreationAnime Group Bot* ✨\n\n"
+        "Fun: /Propose /Kiss /Slap /Hug /Call /Love /Truth /Dare\n"
+        "Group: /Setphoto /Setcap /Setowner /SetGm /Gm /SetGn /Gn /Qr /Social /Rules /Id /Group /Pin\n"
+        "Admin: /Pset /Kset /Sset /Hset /Cset /SQr /Setso /SetRules /Bcast /Warn /Unwarn /Ban /Unban /Mute /Unmute",
+        parse_mode="Markdown")
 
-# ---- /ANIMATED ----
-async def animated(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id
-    u = get_user(uid)
-    if u.get("banned"): return
-    if not update.message.reply_to_message or not update.message.reply_to_message.photo:
-        await update.message.reply_text("❌ *Pehle kisi photo pe reply karo*\n\nPhoto bhejo -> Photo pe reply karke `/Animated tumhara prompt` likho", parse_mode="Markdown"); return
-    prompt = " ".join(context.args)
-    if not prompt:
-        await update.message.reply_text("Prompt likho. Example:\n`/Animated Ram hawa me baal udd raha hai`", parse_mode="Markdown"); return
-    limit = get_limit(uid)
-    if u["used"] >= limit:
-        await update.message.reply_text(f"😅 Limit khatam! Aaj ka {limit} video ho gaya.\n⭐ Premium lo ya kal try karo.", parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⭐ Premium - 39₹ se", callback_data="show_plans")]])); return
-    # Character Name Detect - Ram, Sita etc.
-    chars = u.get("chars", {})
-    found_chars = []
-    for name in chars:
-        if re.search(rf"\b{name}\b", prompt, re.IGNORECASE):
-            found_chars.append(name)
-    if found_chars:
-        await update.message.reply_text(f"🎭 Character mile: {', '.join(found_chars)} ✅ Unka face use ho raha hai...")
-    photo_id = update.message.reply_to_message.photo[-1].file_id
-    msg = await update.message.reply_text(f"🎬 Video ban raha hai...\nPrompt: {prompt}\nMode: {u['mode']} | Type: {u['atype']} | Voice: {u['voice']} | Music: {u['music']}\nThoda wait karo ⏳")
-    # Generate
-    video_file = await generate_video(photo_id, prompt, u["mode"], u["atype"])
-    # Save usage
-    db = load("users.json", {}); db[str(uid)]["used"] += 1; db[str(uid)]["total_videos"] += 1; save("users.json", db)
-    # Watermark logic
-    wm = "" if u["premium"] or uid == ADMIN_ID else "\n💧 Watermark: Made by CreationAnime"
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💾 Save", callback_data=f"save_{msg.message_id}"), InlineKeyboardButton("⬇️ Download", callback_data=f"dl_{msg.message_id}")],
-        [InlineKeyboardButton("🔄 Re-Try (1 Credit)", callback_data=f"retry_{msg.message_id}")],
-    ])
-    # Save last video info for buttons
-    USER_STATE[f"vid_{msg.message_id}"] = {"photo_id": photo_id, "prompt": prompt, "uid": uid}
-    await update.message.reply_photo(photo=video_file, caption=f"✅ *Video Ready!* 🎬\nPrompt: {prompt}\nCharacters: {', '.join(found_chars) or 'None'}{wm}\n\nBache: {limit - u['used'] - 1} / {limit}", parse_mode="Markdown", reply_markup=kb)
-    await msg.delete()
+# ---------- FUN SYSTEM - Propose / Kiss / Slap / Hug ----------
+async def set_fun(update, context, key, name):
+    if not await is_admin(update):
+        await update.message.reply_text("❌ Sirf Admin!"); return
+    if update.message.reply_to_message and update.message.reply_to_message.sticker:
+        if context.args and context.args[0] in ["1", "2"]:
+            DATA[key][f"s{context.args[0]}"] = update.message.reply_to_message.sticker.file_id; save_data()
+            await update.message.reply_text(f"✅ {name} Sticker {context.args[0]} set!"); return
+    if context.args:
+        DATA[key]["text"] = " ".join(context.args); save_data()
+        await update.message.reply_text(f"✅ {name} Text: {DATA[key]['text']}"); return
+    await update.message.reply_text(f"Use: /{name}set 1 /{name}set 2 /{name}set Tumhara Text")
 
-async def video_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; await q.answer()
-    action, mid = q.data.split("_")[0], q.data.split("_")[1]
-    info = USER_STATE.get(f"vid_{mid}")
-    if not info: await q.message.reply_text("Session expire ho gaya. Dobara /Animated karo."); return
-    uid = q.from_user.id
-    if action == "save":
-        gal = load("gallery.json", {}); gal.setdefault(str(uid), []).append(info); save("gallery.json", gal)
-        await q.message.reply_text("💾 Gallery me save ho gaya! /Gallery me dekho.")
-    elif action == "dl":
-        await q.message.reply_photo(photo=info["photo_id"], caption="⬇️ Download - Tumhara Video File")
-    elif action == "retry":
-        db = load("users.json", {}); u = db[str(uid)]
-        if u.get("credits", 0) < 1 and uid != ADMIN_ID:
-            await q.message.reply_text("❌ Credit nahi hai. Referral se +2 Credits lo ya Premium lo."); return
-        if uid != ADMIN_ID: db[str(uid)]["credits"] -= 1; save("users.json", db)
-        await q.message.reply_text(f"🔄 Re-Try ho raha hai...\nPrompt: {info['prompt']}")
-        await q.message.reply_photo(photo=info["photo_id"], caption=f"✅ Re-Try Ready! Prompt: {info['prompt']}")
+async def do_fun(update, context, key):
+    count_group(update.effective_chat.id)
+    d = DATA[key]
+    if not d["s1"] or not d["s2"]:
+        await update.message.reply_text("❌ Admin ne set nahi kiya"); return
+    m1 = await update.message.reply_sticker(d["s1"])
+    await asyncio.sleep(3)
+    try: await m1.delete()
+    except: pass
+    await update.message.reply_sticker(d["s2"])
+    target = ""
+    if update.message.reply_to_message:
+        target = f" to {mention(update.message.reply_to_message.from_user)}"
+    await update.message.reply_text(f"{mention(update.effective_user)}{target} {d['text']}", parse_mode="Markdown")
 
-# ---- GALLERY / PROFILE ----
-async def gallery(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query if update.callback_query else None
-    uid = update.effective_user.id
-    gal = load("gallery.json", {}).get(str(uid), [])
-    txt = "🖼️ *Gallery*\n\n" + ("\n".join([f"{i+1}. {g['prompt'][:40]}" for i, g in enumerate(gal)]) if gal else "Abhi khali hai. Video ke niche Save dabao.")
-    if q: await q.edit_message_text(txt, parse_mode="Markdown")
-    else: await update.message.reply_text(txt, parse_mode="Markdown")
+async def pset(update, context): await set_fun(update, context, "propose", "P")
+async def propose(update, context): await do_fun(update, context, "propose")
+async def kset(update, context): await set_fun(update, context, "kiss", "K")
+async def kiss(update, context): await do_fun(update, context, "kiss")
+async def sset(update, context): await set_fun(update, context, "slap", "S")
+async def slap(update, context): await do_fun(update, context, "slap")
+async def hset(update, context): await set_fun(update, context, "hug", "H")
+async def hug(update, context): await do_fun(update, context, "hug")
 
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id; u = get_user(uid)
-    txt = f"👤 *Profile*\n\nNaam: {update.effective_user.first_name}\nID: `{uid}`\nPlan: {u['premium'] or 'Free'}\nExpiry: {u.get('expiry') or '-'}\nAaj Bache: {get_limit(uid)-u['used']} / {get_limit(uid)}\nCredits: {u['credits']}\nTotal Videos: {u['total_videos']}\nCharacters: {len(u.get('chars', {}))}"
-    if update.callback_query: await update.callback_query.edit_message_text(txt, parse_mode="Markdown")
-    else: await update.message.reply_text(txt, parse_mode="Markdown")
-
-# ---- TOPIC / STORY ----
-TOPICS = ["Ramayan - Vanvas", "Ek Robot Dost", "School ka Last Day", "Jungle me Chhupa Khazana", "Time Travel Wala Ladka"]
-async def topic(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=f"topic_{i}")] for i, t in enumerate(TOPICS)])
-    if update.callback_query: await update.callback_query.edit_message_text("📖 *Topic Choose Karo:*", parse_mode="Markdown", reply_markup=kb)
-    else: await update.message.reply_text("📖 *Topic Choose Karo:*", parse_mode="Markdown", reply_markup=kb)
-async def topic_detail(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; await q.answer(); idx = int(q.data.replace("topic_", "")); t = TOPICS[idx]
-    await q.edit_message_text(f"📖 *{t}*\n\nStory: Ek din {t} me ek ladka nikalta hai...\n\n*3 Prompts:*\n1. {t} - starting scene, morning light\n2. {t} - middle twist, rain + action\n3. {t} - happy ending, sunset\n\nInko /Animated me use karo!", parse_mode="Markdown")
-
-async def story(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📚 *Story Mode*\n\n/Topic se topic lo, fir 3 parts me banao:\nPart 1: /Animated ... starting\nPart 2: /Animated ... middle\nPart 3: /Animated ... ending\n\nHar Part = 5 Credits (Free me 1 Part free)", parse_mode="Markdown")
-
-# ---- MODES / ATYPE / VOICE / MUSIC ----
-async def modes(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id; db = load("users.json", {})
-    if context.args and context.args[0] in ["1", "2"]:
-        if context.args[0] == "1" and not db[str(uid)].get("premium") and uid != ADMIN_ID:
-            await update.message.reply_text("❌ Super Mod sirf Premium ke liye hai."); return
-        db[str(uid)]["mode"] = "super" if context.args[0]=="1" else "fast"; save("users.json", db)
-        await update.message.reply_text(f"✅ Mode set: {db[str(uid)]['mode']}"); return
-    await update.message.reply_text("⚙️ *Modes*\n`/Modes 1` - Super Mod - 10 sec, 1080p, Slow, Premium Only\n`/Modes 2` - Fast Mod - 5 sec, 720p, Fast", parse_mode="Markdown")
-async def atype(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args: await update.message.reply_text("`/AType 2D` / `/AType 3D` / `/AType Anime` / `/AType Realistic`", parse_mode="Markdown"); return
-    db = load("users.json", {}); db[str(update.message.from_user.id)]["atype"] = " ".join(context.args); save("users.json", db)
-    await update.message.reply_text(f"✅ Animation Type: {' '.join(context.args)}")
-async def voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args: await update.message.reply_text("`/Voice Girl` / `/Voice Boy` / `/Voice Off`"); return
-    db = load("users.json", {}); db[str(update.message.from_user.id)]["voice"] = " ".join(context.args); save("users.json", db)
-    await update.message.reply_text(f"✅ Voice: {' '.join(context.args)}")
-async def music(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args: await update.message.reply_text("`/Music Sad` / `/Music Funny` / `/Music Action` / `/Music Off`"); return
-    db = load("users.json", {}); db[str(update.message.from_user.id)]["music"] = " ".join(context.args); save("users.json", db)
-    await update.message.reply_text(f"✅ Music: {' '.join(context.args)}")
-
-# ---- CHARACTER ----
-async def character(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id; db = load("users.json", {}); u = db[str(uid)]
-    if not context.args:
-        chars = u.get("chars", {})
-        txt = "🎭 *Tumhare Characters:*\n" + ("\n".join(chars.keys()) if chars else "Koi nahi. Photo pe reply karke `/Character Ram` likho.")
-        await update.message.reply_text(txt, parse_mode="Markdown"); return
-    if context.args[0].lower() == "delete" and len(context.args) > 1:
-        name = context.args[1]; u["chars"].pop(name, None); u["chars"].pop(name.lower(), None); save("users.json", db)
-        await update.message.reply_text(f"🗑️ {name} delete ho gaya."); return
-    if context.args[0].lower() == "clear":
-        u["chars"] = {}; save("users.json", db); await update.message.reply_text("🗑️ Saare characters clear."); return
-    # Save
-    if not update.message.reply_to_message or not update.message.reply_to_message.photo:
-        await update.message.reply_text("❌ Photo pe reply karke likho: `/Character Ram`", parse_mode="Markdown"); return
-    name = context.args[0]
-    if len(u.get("chars", {})) >= get_max_char(uid):
-        await update.message.reply_text(f"❌ Limit full! Max {get_max_char(uid)} character. Premium lo."); return
-    u["chars"][name] = update.message.reply_to_message.photo[-1].file_id; save("users.json", db)
-    await update.message.reply_text(f"✅ *{name} save ho gaya!*\nAb jab bhi prompt me {name} likhoge, yahi face use hoga.", parse_mode="Markdown")
-
-# ---- REMIX / BATCH ----
-async def remix(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ---------- LOVE / TRUTH / DARE ----------
+async def love(update, context):
+    count_group(update.effective_chat.id)
     if not update.message.reply_to_message:
-        await update.message.reply_text("Video pe reply karke /Remix likho."); return
-    await update.message.reply_text("🔄 Remix ban raha hai... same photo ka naya version.")
-async def batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📦 *Batch Mode*\n3 photo ek saath bhejo, fir `/Animated` likho - 3 video ek saath banenge.\nExtra Batch = 2 Credits.", parse_mode="Markdown")
+        await update.message.reply_text("Kisi pe reply karke /Love likho ❤️"); return
+    u1 = update.effective_user.username or update.effective_user.first_name
+    u2 = update.message.reply_to_message.from_user.username or update.message.reply_to_message.from_user.first_name
+    h = hashlib.md5(f"{u1}{u2}".encode()).hexdigest()
+    pct = int(h[:2], 16) % 101
+    await update.message.reply_text(f"❤️ {mention(update.effective_user)} + {mention(update.message.reply_to_message.from_user)}\nLove = *{pct}%* {'🔥 Perfect Match!' if pct>80 else '😅 Thoda Try Karo'}", parse_mode="Markdown")
 
-# ---- PREMIUM + PAYMENT ----
-async def show_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔹 BASIC 39₹ - UPI", callback_data="buy_basic_upi"), InlineKeyboardButton("⭐ BASIC 100 Stars", callback_data="buy_basic_stars")],
-        [InlineKeyboardButton("🔥 PRO 69₹ - UPI", callback_data="buy_pro_upi"), InlineKeyboardButton("⭐ PRO 175 Stars", callback_data="buy_pro_stars")],
-        [InlineKeyboardButton("👑 ULTRA 99₹ - UPI", callback_data="buy_ultra_upi"), InlineKeyboardButton("⭐ ULTRA 250 Stars", callback_data="buy_ultra_stars")],
-    ])
-    txt = "⭐ *PREMIUM PLANS*\n\n🔹 BASIC 39₹ - 20/Day, 0 Credits, No Watermark\n🔥 PRO 69₹ - 150/Day, 100 Credits, Voice+Music\n👑 ULTRA 99₹ - 500/Day, 300 Credits, Sab Unlimited\n\nUPI ya Stars se pay karo 👇"
-    if update.callback_query: await update.callback_query.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
-    else: await update.message.reply_text(txt, parse_mode="Markdown", reply_markup=kb)
+TRUTHS = ["Tumhara crush kaun hai? 😏", "Last baar kab roye the?", "Sabse embarrassing moment kya tha?", "Kisi ko stalk kiya hai? 👀", "Phone ka last search kya tha?"]
+DARES = ["Group me 'I Love You' likho 😂", "Apni DP 1 ghante ke liye change karo", "Kisi ko propose karo /Propose se", "10 baar 'Mujhe Pyaar Ho Gaya' likho", "Apna crush ka naam batao"]
+async def truth(update, context): await update.message.reply_text(f"🙈 Truth: {random.choice(TRUTHS)}")
+async def dare(update, context): await update.message.reply_text(f"🔥 Dare: {random.choice(DARES)}")
 
-async def buy_upi(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; await q.answer()
-    plan_key = q.data.replace("buy_", "").replace("_upi", ""); plan = PLANS[plan_key]
-    PENDING[q.from_user.id] = {"plan": plan_key, "step": "screenshot"}
-    await q.message.reply_photo(photo=open(QR_FILE, "rb"), caption=f"💳 *{plan['name']} - {plan['price']}₹*\n\n1. Is QR pe {plan['price']}₹ pay karo\n2. Screenshot bhejo\n3. Phir UTR bhejo\n\n⚠️ Exact amount bhejna.", parse_mode="Markdown")
-    await q.message.reply_text("📸 Ab payment ka *Screenshot* bhejo:", parse_mode="Markdown")
+# ---------- CALL ----------
+async def cset(update, context):
+    if not await is_admin(update): await update.message.reply_text("❌ Sirf Admin!"); return
+    if update.message.reply_to_message and update.message.reply_to_message.photo and context.args and context.args[0] == "1":
+        DATA["call"]["p1"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ Call Photo 1 set!"); return
+    if context.args:
+        DATA["call"]["msg2"] = " ".join(context.args); save_data()
+        await update.message.reply_text(f"✅ Call Msg: {DATA['call']['msg2']}"); return
+    await update.message.reply_text("Use: Photo pe reply /Cset 1 | /Cset She Rejected Your Call")
+async def cgset(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message and update.message.reply_to_message.sticker:
+        DATA["call"]["s3"] = update.message.reply_to_message.sticker.file_id; save_data()
+        await update.message.reply_text("✅ Call Block Sticker (3) set!")
+async def cbset(update, context):
+    if not await is_admin(update): return
+    if context.args:
+        DATA["call"]["msg4"] = " ".join(context.args); save_data()
+        await update.message.reply_text(f"✅ Block Msg (4): {DATA['call']['msg4']}")
+async def call_cmd(update, context):
+    count_group(update.effective_chat.id)
+    uid = update.effective_user.id; now = datetime.datetime.now()
+    if uid in BLOCKED and now < BLOCKED[uid]:
+        await update.message.reply_text("🚫 Tum 5 min ke liye block ho!"); return
+    CALL_COUNT.setdefault(uid, []).append(now)
+    CALL_COUNT[uid] = [t for t in CALL_COUNT[uid] if (now - t).seconds < 60]
+    if len(CALL_COUNT[uid]) >= 5:
+        CALL_COUNT[uid] = []
+        BLOCKED[uid] = now + datetime.timedelta(minutes=5)
+        if DATA["call"]["s3"]: await update.message.reply_sticker(DATA["call"]["s3"])
+        await update.message.reply_text(f"{mention(update.effective_user)} {DATA['call']['msg4']}", parse_mode="Markdown")
+        return
+    if DATA["call"]["p1"]:
+        m1 = await update.message.reply_photo(DATA["call"]["p1"])
+        await asyncio.sleep(3)
+        try: await m1.delete()
+        except: pass
+    await update.message.reply_text(f"{mention(update.effective_user)} {DATA['call']['msg2']}", parse_mode="Markdown")
 
-async def buy_stars(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; await q.answer()
-    plan_key = q.data.replace("buy_", "").replace("_stars", ""); plan = PLANS[plan_key]
-    await context.bot.send_invoice(chat_id=q.from_user.id, title=f"CreationAnime {plan['name']}", description=f"{plan['name']} Premium - {plan['limit']} Clips/Day, 30 Days", payload=f"premium_{plan_key}", provider_token="", currency="XTR", prices=[{"label": plan['name'], "amount": plan["stars"]}])
-    await q.message.reply_text("⭐ Stars Invoice bhej diya, pay karo.")
-
-async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.pre_checkout_query.answer(ok=True)
-async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    plan_key = update.message.successful_payment.invoice_payload.replace("premium_", "")
-    plan = PLANS[plan_key]; uid = update.message.from_user.id
-    expiry = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
-    db = load("users.json", {}); db[str(uid)]["premium"] = plan_key; db[str(uid)]["expiry"] = expiry; db[str(uid)]["credits"] += plan["credits"]; save("users.json", db)
-    await update.message.reply_text(f"🎉 Stars Payment Success! {plan['name']} ON ho gaya ✅")
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id
-    if uid in PENDING and PENDING[uid]["step"] == "screenshot":
-        PENDING[uid]["photo_id"] = update.message.photo[-1].file_id; PENDING[uid]["step"] = "utr"
-        await update.message.reply_text("✅ Screenshot mil gaya! Ab *UTR Number* bhejo:", parse_mode="Markdown"); return
-
-async def handle_text_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id
-    if uid in PENDING and PENDING[uid]["step"] == "utr":
-        utr = update.message.text.strip(); plan = PLANS[PENDING[uid]["plan"]]
-        kb = [[InlineKeyboardButton("✅ Approve", callback_data=f"approve_{uid}_{PENDING[uid]['plan']}"), InlineKeyboardButton("❌ Reject", callback_data=f"reject_{uid}")]]
-        await context.bot.send_photo(ADMIN_ID, photo=PENDING[uid]["photo_id"], caption=f"🔔 *NEW PAYMENT*\n\n👤 {update.message.from_user.first_name} (@{update.message.from_user.username})\n🆔 `{uid}`\n📦 {plan['name']} - {plan['price']}₹\n🧾 UTR: `{utr}`", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
-        PENDING[uid]["step"] = "waiting"; await update.message.reply_text("⏳ Check ho raha hai... Approve hote hi Premium ON.")
-        return True
-    return False
-
-async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; await q.answer(); data = q.data.split("_"); action = data[0]; tid = int(data[1])
-    if action == "approve":
-        plan = PLANS[data[2]]; expiry = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
-        db = load("users.json", {}); db[str(tid)]["premium"] = data[2]; db[str(tid)]["expiry"] = expiry; db[str(tid)]["credits"] += plan["credits"]; save("users.json", db)
-        await context.bot.send_message(tid, f"🎉 *{plan['name']} Premium ON!* ✅\nValid till: {expiry}\nCredits: +{plan['credits']}", parse_mode="Markdown")
-        await q.edit_message_caption("✅ APPROVED")
+# ---------- WELCOME / RULES / ID / PIN ----------
+async def setphoto(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message and update.message.reply_to_message.photo:
+        DATA["welcome"]["photo"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ Welcome Photo set!")
+async def setcap(update, context):
+    if not await is_admin(update): return
+    DATA["welcome"]["caption"] = " ".join(context.args); save_data()
+    await update.message.reply_text(f"✅ Caption: {DATA['welcome']['caption']}")
+async def setowner(update, context):
+    if not await is_admin(update): return
+    DATA["welcome"]["owner"] = " ".join(context.args); save_data()
+    await update.message.reply_text(f"✅ Owner Link: {DATA['welcome']['owner']}")
+async def welcome_new(update, context):
+    for m in update.message.new_chat_members:
+        w = DATA["welcome"]
+        cap = w["caption"].replace("{name}", m.first_name).replace("{group}", update.effective_chat.title or "Group")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("👑 Owner", url=w["owner"])], [InlineKeyboardButton("🏆 Group", callback_data="top_groups")]])
+        if w["photo"]: await update.message.reply_photo(w["photo"], caption=cap, reply_markup=kb)
+        else: await update.message.reply_text(cap, reply_markup=kb)
+async def setrules(update, context):
+    if not await is_admin(update): return
+    DATA["rules"] = " ".join(context.args); save_data()
+    await update.message.reply_text("✅ Rules set ho gaye!")
+async def rules(update, context): await update.message.reply_text(f"📜 *Rules:*\n\n{DATA['rules']}", parse_mode="Markdown")
+async def id_cmd(update, context):
+    if update.message.reply_to_message:
+        u = update.message.reply_to_message.from_user
+        await update.message.reply_text(f"👤 {u.first_name}\nID: `{u.id}`\nUsername: @{u.username or 'None'}", parse_mode="Markdown")
     else:
-        await context.bot.send_message(tid, "❌ Payment reject ho gaya."); await q.edit_message_caption("❌ REJECTED")
-    PENDING.pop(tid, None)
+        u = update.effective_user
+        await update.message.reply_text(f"Tumhara ID: `{u.id}`", parse_mode="Markdown")
+async def pin_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        await context.bot.pin_chat_message(update.effective_chat.id, update.message.reply_to_message.message_id)
+        await update.message.reply_text("📌 Pin ho gaya!")
 
-# ---- ADMIN ----
-async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    await update.message.reply_text("👑 *Admin Panel*\n\n`/GiveCredits [id] [amount]`\n`/AddPremium [id] [basic/pro/ultra]`\n`/Ban [id]`\n`/Broadcast` - uske baad msg bhejo", parse_mode="Markdown")
+# ---------- TOP 5 GROUP ----------
+async def group_cmd(update, context):
+    top = sorted(DATA["group_count"].items(), key=lambda x: x[1], reverse=True)[:5]
+    if not top: await update.message.reply_text("Abhi koi group data nahi hai."); return
+    kb = []
+    for gid, cnt in top:
+        try:
+            chat = await context.bot.get_chat(int(gid))
+            kb.append([InlineKeyboardButton(f"{chat.title} - {cnt} uses", url=f"https://t.me/{chat.username}" if chat.username else "https://t.me/")])
+        except: pass
+    await update.message.reply_text("🏆 *Top 5 Groups:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+async def top_groups_cb(update, context):
+    q = update.callback_query; await q.answer()
+    top = sorted(DATA["group_count"].items(), key=lambda x: x[1], reverse=True)[:5]
+    kb = []
+    for gid, cnt in top:
+        try:
+            chat = await context.bot.get_chat(int(gid))
+            kb.append([InlineKeyboardButton(f"{chat.title} - {cnt}", url=f"https://t.me/{chat.username}" if chat.username else "https://t.me/")])
+        except: pass
+    await q.message.reply_text("🏆 Top 5 Groups:", reply_markup=InlineKeyboardMarkup(kb))
 
-async def give_credits(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    if len(context.args) < 2:
-        await update.message.reply_text("Use: `/GiveCredits 123456 100`", parse_mode="Markdown"); return
-    db = load("users.json", {})
-    uid = context.args[0]
-    if uid not in db:
-        await update.message.reply_text("❌ User nahi mila."); return
-    db[uid]["credits"] = db[uid].get("credits", 0) + int(context.args[1])
-    save("users.json", db)
-    await update.message.reply_text(f"✅ {context.args[1]} Credits de diye ID: {uid}")
-    try: await context.bot.send_message(int(uid), f"🎁 Admin ne tumhe {context.args[1]} Credits diye! 🔥")
-    except: pass
+# ---------- GM / GN / QR / SOCIAL ----------
+async def set_gm(update, context):
+    if not await is_admin(update):
+        await update.message.reply_text("❌ Sirf Admin!"); return
+    if update.message.reply_to_message and update.message.reply_to_message.photo:
+        DATA["gm"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ GM Photo save ho gaya!")
+    else: await update.message.reply_text("❌ Photo pe reply karke /SetGm likho")
+async def gm(update, context):
+    if DATA["gm"]: await update.message.reply_photo(DATA["gm"], caption="Good Morning ❤️☀️")
+    else: await update.message.reply_text("Good Morning ❤️☀️")
+async def set_gn(update, context):
+    if not await is_admin(update):
+        await update.message.reply_text("❌ Sirf Admin!"); return
+    if update.message.reply_to_message and update.message.reply_to_message.photo:
+        DATA["gn"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ GN Photo save ho gaya!")
+    else: await update.message.reply_text("❌ Photo pe reply karke /SetGn likho")
+async def gn(update, context):
+    if DATA["gn"]: await update.message.reply_photo(DATA["gn"], caption="Good Night 😴❤️")
+    else: await update.message.reply_text("Good Night 😴❤️")
+async def sqr(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message and update.message.reply_to_message.photo:
+        DATA["qr"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ QR Photo save ho gaya!")
+async def qr_cmd(update, context):
+    if DATA["qr"]: await update.message.reply_photo(DATA["qr"], caption="📸 Scan Karo")
+    else: await update.message.reply_text("❌ QR set nahi hai. /SQr se set karo")
+async def setso(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message and update.message.reply_to_message.photo:
+        DATA["social"] = update.message.reply_to_message.photo[-1].file_id; save_data()
+        await update.message.reply_text("✅ Social Photo set!")
+async def social(update, context):
+    if DATA["social"]: await update.message.reply_photo(DATA["social"], caption="Follow Us ❤️")
+    else: await update.message.reply_text("❌ /Setso se photo set karo")
 
-async def add_premium(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    if len(context.args) < 2:
-        await update.message.reply_text("Use: `/AddPremium 123456 pro`", parse_mode="Markdown"); return
-    uid, plan_key = context.args[0], context.args[1].lower()
-    if plan_key not in PLANS:
-        await update.message.reply_text("Plan galat hai. basic / pro / ultra likho."); return
-    db = load("users.json", {})
-    if uid not in db:
-        await update.message.reply_text("❌ User nahi mila."); return
-    expiry = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
-    db[uid]["premium"] = plan_key
-    db[uid]["expiry"] = expiry
-    db[uid]["credits"] = db[uid].get("credits", 0) + PLANS[plan_key]["credits"]
-    save("users.json", db)
-    await update.message.reply_text(f"✅ {PLANS[plan_key]['name']} Premium de diya ID: {uid} | Till: {expiry}")
-    try: await context.bot.send_message(int(uid), f"🎉 Admin ne tumhe *{PLANS[plan_key]['name']} Premium* de diya! ✅\nValid till: {expiry}", parse_mode="Markdown")
-    except: pass
+# ---------- BCAST ----------
+async def bcast(update, context):
+    if not await is_admin(update): await update.message.reply_text("❌ Sirf Admin!"); return
+    if not update.message.reply_to_message:
+        await update.message.reply_text("❌ Kisi msg/photo/video pe reply karke /Bcast likho"); return
+    orig = update.message.reply_to_message; sent = 0
+    for cid in DATA["chats"]:
+        try:
+            if orig.photo: await context.bot.send_photo(cid, orig.photo[-1].file_id, caption=orig.caption)
+            elif orig.video: await context.bot.send_video(cid, orig.video.file_id, caption=orig.caption)
+            elif orig.sticker: await context.bot.send_sticker(cid, orig.sticker.file_id)
+            elif orig.text: await context.bot.send_message(cid, orig.text)
+            sent += 1
+        except: pass
+    await update.message.reply_text(f"✅ Broadcast {sent} jagah gaya!")
 
-async def ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    if len(context.args) < 1:
-        await update.message.reply_text("Use: `/Ban 123456`", parse_mode="Markdown"); return
-    uid = context.args[0]
-    db = load("users.json", {})
-    if uid not in db:
-        await update.message.reply_text("❌ User nahi mila."); return
-    db[uid]["banned"] = True
-    save("users.json", db)
-    await update.message.reply_text(f"🚫 User {uid} Ban ho gaya.")
-    try: await context.bot.send_message(int(uid), "🚫 Tumhe Admin ne ban kar diya hai.")
-    except: pass
+# ---------- MANAGE ----------
+async def warn_cmd(update, context):
+    if not await is_admin(update): return
+    if not update.message.reply_to_message: await update.message.reply_text("Kisi pe reply karke /Warn likho"); return
+    uid = str(update.message.reply_to_message.from_user.id)
+    DATA["warns"][uid] = DATA["warns"].get(uid, 0) + 1; save_data()
+    w = DATA["warns"][uid]
+    if w >= 3:
+        try: await context.bot.restrict_chat_member(update.effective_chat.id, int(uid), permissions=ChatPermissions(can_send_messages=False))
+        except: pass
+        await update.message.reply_text(f"⚠️ {mention(update.message.reply_to_message.from_user)} ko 3 Warn - Auto Mute!", parse_mode="Markdown")
+    else: await update.message.reply_text(f"⚠️ Warn {w}/3 - {mention(update.message.reply_to_message.from_user)}", parse_mode="Markdown")
+async def unwarn_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        uid = str(update.message.reply_to_message.from_user.id)
+        DATA["warns"][uid] = 0; save_data()
+        await update.message.reply_text("✅ Warn clear ho gaya!")
+async def ban_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        await context.bot.ban_chat_member(update.effective_chat.id, update.message.reply_to_message.from_user.id)
+        await update.message.reply_text("🚫 Ban ho gaya!")
+async def unban_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        await context.bot.unban_chat_member(update.effective_chat.id, update.message.reply_to_message.from_user.id)
+        await update.message.reply_text("✅ Unban ho gaya!")
+async def mute_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        until = datetime.datetime.now() + datetime.timedelta(hours=1)
+        await context.bot.restrict_chat_member(update.effective_chat.id, update.message.reply_to_message.from_user.id, permissions=ChatPermissions(can_send_messages=False), until_date=until)
+        await update.message.reply_text("🔇 1 ghante ke liye Mute!")
+async def unmute_cmd(update, context):
+    if not await is_admin(update): return
+    if update.message.reply_to_message:
+        await context.bot.restrict_chat_member(update.effective_chat.id, update.message.reply_to_message.from_user.id, permissions=ChatPermissions(can_send_messages=True, can_send_media_messages=True, can_send_other_messages=True))
+        await update.message.reply_text("🔊 Unmute ho gaya!")
+async def anti_link(update, context):
+    if not update.message.text: return
+    if "http://" in update.message.text or "https://" in update.message.text or "t.me/" in update.message.text:
+        try:
+            m = await update.effective_chat.get_member(update.effective_user.id)
+            if m.status in ["creator", "administrator"]: return
+            await update.message.delete()
+            await update.message.reply_text(f"🚫 Link allowed nahi hai {mention(update.effective_user)}", parse_mode="Markdown")
+        except: pass
+async def track_chat(update, context):
+    if str(update.effective_chat.id) not in DATA["chats"]:
+        DATA["chats"].append(str(update.effective_chat.id)); save_data()
 
-async def unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    if len(context.args) < 1: return
-    uid = context.args[0]
-    db = load("users.json", {})
-    if uid in db:
-        db[uid]["banned"] = False
-        save("users.json", db)
-        await update.message.reply_text(f"✅ User {uid} Unban ho gaya.")
-
-async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id != ADMIN_ID: return
-    USER_STATE["broadcast"] = True
-    await update.message.reply_text("📣 Ab Broadcast wala msg bhejo, sab users ko jayega.")
-
-# ---- TEXT HANDLER (Payment UTR + Broadcast) ----
-async def handle_all_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.message.from_user.id
-    # Broadcast mode
-    if USER_STATE.get("broadcast") and uid == ADMIN_ID:
-        USER_STATE["broadcast"] = False
-        db = load("users.json", {})
-        sent = 0
-        for target in db:
-            try:
-                await context.bot.send_message(int(target), f"📣 *Announcement:*\n\n{update.message.text}", parse_mode="Markdown")
-                sent += 1
-            except: pass
-        await update.message.reply_text(f"✅ Broadcast {sent} users ko gaya.")
-        return
-    # Payment UTR
-    if await handle_text_payment(update, context):
-        return
-
-# ---- MAIN - SAB HANDLERS ----
+# ---------- MAIN ----------
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
-
-    # Basic Commands
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("Animated", animated))
-    app.add_handler(CommandHandler("Gallery", gallery))
-    app.add_handler(CommandHandler("Profile", profile))
-    app.add_handler(CommandHandler("Topic", topic))
-    app.add_handler(CommandHandler("Story", story))
-    app.add_handler(CommandHandler("Modes", modes))
-    app.add_handler(CommandHandler("AType", atype))
-    app.add_handler(CommandHandler("Character", character))
-    app.add_handler(CommandHandler("Voice", voice))
-    app.add_handler(CommandHandler("Music", music))
-    app.add_handler(CommandHandler("Remix", remix))
-    app.add_handler(CommandHandler("Batch", batch))
-    app.add_handler(CommandHandler("Premium", show_plans))
-
-    # Admin Commands
-    app.add_handler(CommandHandler("Admin", admin))
-    app.add_handler(CommandHandler("GiveCredits", give_credits))
-    app.add_handler(CommandHandler("AddPremium", add_premium))
-    app.add_handler(CommandHandler("Ban", ban))
-    app.add_handler(CommandHandler("Unban", unban))
-    app.add_handler(CommandHandler("Broadcast", broadcast_cmd))
-
-    # Buttons / Callback
-    app.add_handler(CallbackQueryHandler(topic_detail, pattern="^topic_"))
-    app.add_handler(CallbackQueryHandler(show_plans, pattern="^show_plans$"))
-    app.add_handler(CallbackQueryHandler(gallery, pattern="^gallery$"))
-    app.add_handler(CallbackQueryHandler(profile, pattern="^profile$"))
-    app.add_handler(CallbackQueryHandler(buy_upi, pattern="^buy_.*_upi$"))
-    app.add_handler(CallbackQueryHandler(buy_stars, pattern="^buy_.*_stars$"))
-    app.add_handler(CallbackQueryHandler(admin_action, pattern="^(approve|reject)_"))
-    app.add_handler(CallbackQueryHandler(video_buttons, pattern="^(save|dl|retry)_"))
-    app.add_handler(CallbackQueryHandler(start, pattern="^help_animated$"))
-
-    # Messages
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_text))
-
+    for cmd, fn in [
+        ("start", start),
+        ("Propose", propose), ("Pset", pset),
+        ("Kiss", kiss), ("Kset", kset),
+        ("Slap", slap), ("Sset", sset),
+        ("Hug", hug), ("Hset", hset),
+        ("Love", love), ("Truth", truth), ("Dare", dare),
+        ("Call", call_cmd), ("Cset", cset), ("CGset", cgset), ("CBset", cbset),
+        ("Setphoto", setphoto), ("Setcap", setcap), ("Setowner", setowner),
+        ("SetRules", setrules), ("Rules", rules), ("Id", id_cmd), ("Pin", pin_cmd),
+        ("Group", group_cmd),
+        ("SetGm", set_gm), ("Gm", gm), ("GoodMorning", gm),
+        ("SetGn", set_gn), ("Gn", gn), ("GoodNight", gn),
+        ("SQr", sqr), ("Qr", qr_cmd),
+        ("Setso", setso), ("Social", social),
+        ("Bcast", bcast), ("Broadcast", bcast),
+        ("Warn", warn_cmd), ("Unwarn", unwarn_cmd),
+        ("Ban", ban_cmd), ("Unban", unban_cmd),
+        ("Mute", mute_cmd), ("Unmute", unmute_cmd),
+    ]:
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(CallbackQueryHandler(top_groups_cb, pattern="^top_groups$"))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, anti_link))
+    app.add_handler(MessageHandler(filters.ALL, track_chat))
     print("Bot Running...")
     app.run_polling()
 
